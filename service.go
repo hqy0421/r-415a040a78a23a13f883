@@ -16,15 +16,19 @@ import (
 )
 
 type Service struct {
-	mu           sync.Mutex
-	clock        queries.Clock
-	Listeners    *listeners.Table
-	Filters      *filters.Engine
-	Queries      *queries.Scheduler
-	Plans        *forward.PlanStore
-	Forward      *forward.Engine
-	Monitor      *monitor.Reconciler
-	Ledger       *monitor.Ledger
+	mu        sync.Mutex
+	clock     queries.Clock
+	Listeners *listeners.Table
+	Filters   *filters.Engine
+	Queries   *queries.Scheduler
+	Plans     *forward.PlanStore
+	Forward   *forward.Engine
+	Monitor   *monitor.Reconciler
+	Ledger    *monitor.Ledger
+	// Archive, when configured, durably records each reconciliation conclusion
+	// (plan at the time, per-endpoint receipts, gaps) with retention, rotation
+	// and tail-recovery semantics. Nil keeps the in-memory ledger only.
+	Archive      *monitor.Archive
 	defaultLease time.Duration
 	replay       *control.ReplayGuard
 }
@@ -33,6 +37,8 @@ type ServiceConfig struct {
 	Clock queries.Clock
 	Query queries.Config
 	Sink  forward.Sink
+	// Archive optionally enables the retention-managed reconciliation log.
+	Archive *monitor.Archive
 }
 
 func New(config ServiceConfig) (*Service, error) {
@@ -59,7 +65,7 @@ func New(config ServiceConfig) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	service := &Service{clock: config.Clock, Listeners: table, Filters: filters.NewEngine(), Queries: scheduler, Plans: plans, Forward: engine, Monitor: monitor.New(config.Clock.Now), Ledger: monitor.NewLedger(4096), defaultLease: config.Query.DefaultLease, replay: replay}
+	service := &Service{clock: config.Clock, Listeners: table, Filters: filters.NewEngine(), Queries: scheduler, Plans: plans, Forward: engine, Monitor: monitor.New(config.Clock.Now), Ledger: monitor.NewLedger(4096), Archive: config.Archive, defaultLease: config.Query.DefaultLease, replay: replay}
 	return service, nil
 }
 
@@ -169,6 +175,11 @@ func (s *Service) Send(datagram forward.Datagram) (forward.Result, monitor.Repor
 	}
 	report := s.Monitor.Reconcile(plan, datagram.ID, result.Receipts, s.Listeners.Active(datagram.Interface, s.clock.Now()))
 	s.Ledger.Add(report)
+	if s.Archive != nil {
+		if _, err := s.Archive.Record(datagram.ID, report, result.Receipts); err != nil {
+			return result, report, fmt.Errorf("persist reconciliation evidence for %s: %w", datagram.ID, err)
+		}
+	}
 	return result, report, nil
 }
 

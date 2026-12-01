@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -15,7 +16,9 @@ import (
 
 	groupferry "groupferry"
 	"groupferry/control"
+	"groupferry/filters"
 	"groupferry/forward"
+	"groupferry/monitor"
 	"groupferry/queries"
 )
 
@@ -38,6 +41,14 @@ func main() {
 		if err := decode(os.Args[2:]); err != nil {
 			log.Fatal(err)
 		}
+	case "investigate":
+		if err := investigate(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+	case "purge":
+		if err := purgeArchive(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
 	default:
 		usage()
 		os.Exit(2)
@@ -45,7 +56,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: groupferry serve [options] | groupferry demo [-json] | groupferry decode <frame.bin>")
+	fmt.Fprintln(os.Stderr, "usage: groupferry serve [options] | groupferry demo [-json] | groupferry decode <frame.bin> | groupferry investigate -dir <archive> -datagram <id> [-json] | groupferry purge -dir <archive> [-max-age d] [-now RFC3339] [-json]")
 }
 
 func serve(args []string) error {
@@ -53,6 +64,10 @@ func serve(args []string) error {
 	controlAddress := flags.String("control", "127.0.0.1:7351", "loopback control UDP address")
 	dataAddress := flags.String("data", "127.0.0.1:7352", "loopback data UDP address")
 	receivers := flags.String("receivers", "", "comma-separated receiver=loopback-host:port mappings")
+	evidenceDir := flags.String("evidence-dir", "", "directory for the retention-managed reconciliation evidence log")
+	retentionMaxAge := flags.Duration("retention-max-age", 7*24*time.Hour, "grace period after a reconciliation scope ends before cleanup")
+	segmentMaxBytes := flags.Int64("segment-max-bytes", 4<<20, "rotate evidence segments once they exceed this many bytes")
+	sweepInterval := flags.Duration("retention-sweep-interval", 0, "if positive, run a retention purge sweep at this interval")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -68,7 +83,17 @@ func serve(args []string) error {
 			}
 		}
 	}
-	service, err := groupferry.New(groupferry.ServiceConfig{Sink: sink, Query: queries.DefaultConfig()})
+	var archive *monitor.Archive
+	if *evidenceDir != "" {
+		var err error
+		archive, err = monitor.NewArchive(*evidenceDir,
+			monitor.WithRetention(monitor.RetentionPolicy{MaxAge: *retentionMaxAge}),
+			monitor.WithSegmentMaxBytes(*segmentMaxBytes))
+		if err != nil {
+			return fmt.Errorf("open evidence archive: %w", err)
+		}
+	}
+	service, err := groupferry.New(groupferry.ServiceConfig{Sink: sink, Query: queries.DefaultConfig(), Archive: archive})
 	if err != nil {
 		return err
 	}
@@ -81,10 +106,133 @@ func serve(args []string) error {
 	if err := server.Listen(ctx); err != nil {
 		return err
 	}
+	if archive != nil && *sweepInterval > 0 {
+		go runRetentionSweep(ctx, archive, *sweepInterval)
+	}
 	controlBound, dataBound := server.Addresses()
-	log.Printf("GroupFerry control=%s data=%s", controlBound, dataBound)
+	log.Printf("GroupFerry control=%s data=%s evidence=%s", controlBound, dataBound, *evidenceDir)
 	<-ctx.Done()
+	if archive != nil {
+		_ = archive.Close()
+	}
 	return server.Close()
+}
+
+func runRetentionSweep(ctx context.Context, archive *monitor.Archive, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			report, err := archive.Purge(time.Now().UTC())
+			if err != nil {
+				log.Printf("retention sweep failed: %v", err)
+				continue
+			}
+			if report.ConclusionsPurged > 0 || report.TombstonesWritten > 0 {
+				log.Printf("retention sweep purged %d conclusions (%d datagrams) reclaimed %d bytes",
+					report.ConclusionsPurged, len(report.PurgedDatagrams), report.BytesReclaimed)
+			}
+		}
+	}
+}
+
+func investigate(args []string) error {
+	flags := flag.NewFlagSet("investigate", flag.ContinueOnError)
+	dir := flags.String("dir", "", "evidence archive directory")
+	datagramID := flags.String("datagram", "", "datagram id to investigate")
+	asJSON := flags.Bool("json", false, "emit JSON")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *dir == "" || *datagramID == "" {
+		return errors.New("investigate requires -dir and -datagram")
+	}
+	archive, err := monitor.NewArchive(*dir)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	result := archive.Lookup(*datagramID)
+	if *asJSON {
+		encoded, _ := json.MarshalIndent(result, "", "  ")
+		fmt.Println(string(encoded))
+		return nil
+	}
+	switch result.Status {
+	case monitor.LookupRetained:
+		e := result.Evidence
+		fmt.Printf("datagram=%s status=retained sequence=%d segment=%s plan_generation=%d expected=%d delivered=%d gaps=%d receipts=%d\n",
+			e.DatagramID, e.Sequence, e.Segment, e.PlanGeneration, e.Report.Expected, e.Report.Delivered, len(e.Report.Gaps), len(e.Receipts))
+		for _, gap := range e.Report.Gaps {
+			fmt.Printf("  gap %s receiver=%s observed=%s\n", gap.Kind, gap.Receiver, gap.Observed)
+		}
+	case monitor.LookupBeyondRetention:
+		tb := result.Tombstone
+		fmt.Printf("datagram=%s status=beyond-retention scope=%s generation=%d purged_at=%s reason=%s\n",
+			tb.DatagramID, scopeLabel(tb.Scope), tb.PlanGeneration, tb.PurgedAt.Format(time.RFC3339), tb.Reason)
+		fmt.Println("  evidence was actively removed by retention; this is not a clean/no-loss reconciliation")
+	default:
+		fmt.Printf("datagram=%s status=not-found: %s\n", *datagramID, result.Message)
+	}
+	return nil
+}
+
+func purgeArchive(args []string) error {
+	flags := flag.NewFlagSet("purge", flag.ContinueOnError)
+	dir := flags.String("dir", "", "evidence archive directory")
+	maxAge := flags.Duration("max-age", 7*24*time.Hour, "grace period after scope end before purging")
+	maxRecordAge := flags.Duration("max-record-age", 0, "optional age sweep for records without explicit scope end")
+	nowText := flags.String("now", "", "override evaluation time (RFC3339) for deterministic runs")
+	asJSON := flags.Bool("json", false, "emit JSON")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *dir == "" {
+		return errors.New("purge requires -dir")
+	}
+	now := time.Now().UTC()
+	if *nowText != "" {
+		parsed, err := time.Parse(time.RFC3339, *nowText)
+		if err != nil {
+			return fmt.Errorf("invalid -now: %w", err)
+		}
+		now = parsed
+	}
+	archive, err := monitor.NewArchive(*dir, monitor.WithRetention(monitor.RetentionPolicy{MaxAge: *maxAge, MaxRecordAge: *maxRecordAge}))
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	report, err := archive.Purge(now)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		encoded, _ := json.MarshalIndent(report, "", "  ")
+		fmt.Println(string(encoded))
+		return nil
+	}
+	fmt.Printf("purge at %s: scopes=%d purged_scopes=%d conclusions=%d held_skipped=%d tombstones=%d segments_removed=%d rewritten=%d reclaimed=%d bytes\n",
+		report.EvaluatedAt.Format(time.RFC3339), report.ScopesConsidered, report.ScopesPurged, report.ConclusionsPurged,
+		report.HeldSkipped, report.TombstonesWritten, report.SegmentsRemoved, report.SegmentsRewritten, report.BytesReclaimed)
+	for _, id := range report.PurgedDatagrams {
+		fmt.Printf("  purged %s\n", id)
+	}
+	return nil
+}
+
+func scopeLabel(key filters.PlanKey) string {
+	group, source := "", ""
+	if key.Group.IsValid() {
+		group = key.Group.String()
+	}
+	if key.Source.IsValid() {
+		source = key.Source.String()
+	}
+	return key.Interface + "/" + group + "/" + source
 }
 
 func demo(args []string) error {
